@@ -5,6 +5,7 @@ import {DEVICE_FORMAT,createDeviceKey,sealDeviceState,openDeviceState} from './d
 const $ = id => document.getElementById(id);
 let db, vault = null, state = null, deviceKey = null, busy = false, session = 0, secretMode = null, secretRequest = 0;
 let currentGroupId = null, pendingRestore = null, pendingRoster = null, stream = null, scanFrame = null, scanning = false;
+let cameraRequest=0;
 let flaggedGroups = new Set();
 let legacyRecords = [], pendingLegacy = null;
 const blankState = () => ({version:1,eventName:EVENT_NAME,people:[],importedAt:null,reviews:{}});
@@ -13,7 +14,10 @@ const clock = s => new Date(s).toLocaleString('ja-JP',{month:'numeric',day:'nume
 
 function notify(message, type = '') {
   $('notice').textContent = message; $('notice').className = 'notice ' + type; $('notice').hidden = false;
-  if($('group-dialog').open){$('dialog-notice').textContent=message;$('dialog-notice').className='notice '+type;$('dialog-notice').hidden=false;}
+  if($('group-dialog').open){
+    $('dialog-notice').textContent=message;$('dialog-notice').className='notice '+type;$('dialog-notice').hidden=false;
+    document.querySelector('.group-scroll').scrollTop=0;
+  }
   if($('import-dialog').open){$('import-error').textContent=message;$('import-error').hidden=false;}
   if($('backup-dialog').open){$('backup-error').textContent=message;$('backup-error').hidden=false;}
 }
@@ -114,10 +118,21 @@ function render() {
   flaggedGroups=new Set(state.people.filter(p=>p.note.includes('【当日確認】')).map(p=>p.groupId));
   const done=state.people.filter(p=>p.checkedAt).length;
   $('event-name').textContent=state.eventName;
+  const split=state.eventName.indexOf('キレイに');
+  if(split>0)$('event-name').replaceChildren(state.eventName.slice(0,split),document.createElement('br'),state.eventName.slice(split));
+  document.querySelector('.stats').classList.toggle('large-count',state.people.length>=1000);
   $('checked-count').replaceChildren(document.createTextNode(String(done)),Object.assign(document.createElement('small'),{textContent:'名'}));
   $('remaining-count').replaceChildren(document.createTextNode(String(state.people.length-done)),Object.assign(document.createElement('small'),{textContent:'枠'}));
   $('group-count').replaceChildren(document.createTextNode(String(new Set(state.people.map(p=>p.groupId)).size)),Object.assign(document.createElement('small'),{textContent:'件'}));
-  $('no-roster').hidden=state.people.length>0;$('start-camera').disabled=state.people.length===0;
+  const hasRoster=state.people.length>0;
+  $('no-roster').hidden=hasRoster;
+  $('totals').hidden=$('scan-tools').hidden=!hasRoster;
+  $('start-camera').disabled=!hasRoster;
+  $('progress').max=state.people.length||1;
+  $('progress').value=done;
+  const pending=[...flaggedGroups].filter(id=>!state.reviews?.[id]?.confirmedAt).length;
+  $('review-link').hidden=!pending;
+  $('review-link').querySelector('span').textContent='当日確認が必要な申込　'+pending+'件';
   $('provisional-note').hidden=!state.people.some(p=>p.note.includes('【当日確認】'));
   $('import-info').textContent=state.importedAt ? `${state.people.length}名 / 最終取り込み ${clock(state.importedAt)}` : 'まだ取り込まれていません。';
   $('legacy-card').hidden=!legacyRecords.length;
@@ -131,12 +146,14 @@ function switchTab(tab) {
   if (tab!=='scan') stopCamera();
   document.querySelectorAll('.tab-panel').forEach(el=>el.hidden=el.id!=='tab-'+tab);
   document.querySelectorAll('#navigation button').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab); if(el.dataset.tab===tab)el.setAttribute('aria-current','page');else el.removeAttribute('aria-current');});
+  if(tab!=='scan')$('manual-entry').open=false;
   $('notice').hidden=true; window.scrollTo({top:0,behavior:'instant'});
 }
 function renderList() {
   if (!state) return;
-  const q=$('search').value.trim().toLocaleLowerCase('ja-JP'), filter=$('filter').value;
-  const found=state.people.filter(p=>(!q || [p.name,p.representative,p.groupId,p.receiptNumber||'',p.grade||''].some(s=>s.toLocaleLowerCase('ja-JP').includes(q))) && (filter==='all' || (filter==='review' ? needsReview(p.groupId)&&!state.reviews?.[p.groupId]?.confirmedAt : filter==='checked' ? !!p.checkedAt : !p.checkedAt)));
+  const normalize=text=>text.normalize('NFKC').replace(/\s/g,'').toLocaleLowerCase('ja-JP');
+  const q=normalize($('search').value), filter=$('filter').value;
+  const found=state.people.filter(p=>(!q || [p.name,p.representative,p.groupId,p.receiptNumber||'',p.grade||''].some(s=>normalize(s).includes(q))) && (filter==='all' || (filter==='review' ? needsReview(p.groupId)&&!state.reviews?.[p.groupId]?.confirmedAt : filter==='checked' ? !!p.checkedAt : !p.checkedAt)));
   $('people-list').replaceChildren(); $('list-count').textContent=`${found.length}名`;
   for(const p of found.slice(0,100)) {
     const button=document.createElement('button'); button.className='person-row';button.type='button';
@@ -155,29 +172,42 @@ function showGroup(raw,allowReceiptNumber=false) {
   if (!state || busy) return;
   try {
     const members=selectGroup(state.people,raw,allowReceiptNumber);currentGroupId=members[0].groupId;
+    stopCamera();
+    $('manual-id').value='';
+    $('manual-entry').open=false;
+    $('notice').hidden=true;
     $('dialog-notice').textContent='';$('dialog-notice').hidden=true;
     $('group-title').textContent=members[0].representative+' さんの申込';renderGroup();
     if(!$('group-dialog').open) $('group-dialog').showModal();
+    document.querySelector('.group-scroll').scrollTop=0;
   } catch(e){report(e);}
 }
 function renderGroup() {
   const selectedIds=new Set(Array.from($('group-members').querySelectorAll('input:checked:not(:disabled)'),el=>el.value));
   const members=state.people.filter(p=>p.groupId===currentGroupId), count=members.filter(p=>p.checkedAt).length;
-  $('group-status').textContent=(members[0].receiptNumber?members[0].receiptNumber+' · ':'')+(count===members.length ? `全${members.length}枠が受付済みです。二重受付は行いません。` : `${members.length}枠中 ${count}名が受付済み。来場した方を選んでください。`);
+  $('group-status').textContent=(members[0].receiptNumber?members[0].receiptNumber+' · ':'')+(count===members.length ? `全${members.length}枠が受付済みです。二重受付は行いません。` : `${members.length}枠中 ${count}名が受付済み\n来場した方だけを選んでください。`);
   const warnings=[...new Set(members.map(p=>p.note.includes('【当日確認】')?p.note.split('撮影：')[0].trim():'').filter(Boolean))];
   $('group-warning').hidden=!warnings.length;$('group-warning').textContent=warnings.join('\n');
   $('review-section').hidden=!warnings.length;
   const review=state.reviews?.[currentGroupId];
+  if(warnings.length){
+    const jump=document.createElement('button');
+    jump.type='button';jump.className='jump-review';
+    jump.textContent=review?.confirmedAt?'確認済み・メモを見る':'当日確認メモへ';
+    jump.addEventListener('click',()=>$('review-section').scrollIntoView({block:'start'}));
+    $('group-warning').append(jump);
+  }
   $('review-note').value=review?.note||'';
   $('review-status').textContent=review?.confirmedAt?'確認済み '+clock(review.confirmedAt):'まだ当日確認を記録していません。';
   $('group-members').replaceChildren();
   for(const p of members) {
-    const div=document.createElement('div');div.className='member';
+    const div=document.createElement('div');div.className='member'+(p.checkedAt?' complete':'');
     const label=document.createElement('label'),checkbox=document.createElement('input'),body=document.createElement('span');
     checkbox.type='checkbox';checkbox.name='person';checkbox.value=p.id;checkbox.disabled=!!p.checkedAt;
-    checkbox.checked=!p.checkedAt&&selectedIds.has(p.id);
+    checkbox.checked=!!p.checkedAt||selectedIds.has(p.id);
     checkbox.addEventListener('change',updateSelection);
-    const name=document.createElement('span');name.textContent=p.name+' / '+p.role;body.append(name);
+    const name=document.createElement('span');name.className='person-name';name.textContent=p.name;
+    const role=document.createElement('span');role.className='role';role.textContent=p.role;body.append(name,role);
     if(p.role==='子ども'){const grade=document.createElement('span');grade.className='person-grade';grade.textContent='学年・年齢：'+(p.grade||'未登録');body.append(grade);}
     if(p.checkedAt){const done=document.createElement('span');done.className='person-detail';done.textContent='受付済み '+clock(p.checkedAt);body.append(done);}
     const memberNote=p.note.includes('【当日確認】')?(p.note.includes('撮影：')?'撮影：'+p.note.split('撮影：').slice(1).join('撮影：'):''):p.note;
@@ -191,25 +221,34 @@ function renderGroup() {
     $('group-members').append(div);
   }
   $('checkin-submit').hidden=count===members.length;
+  $('checkin-submit').parentElement.hidden=count===members.length;
   updateSelection();
 }
 function updateSelection(){const count=$('group-members').querySelectorAll('input:checked:not(:disabled)').length;$('checkin-submit').textContent=count?`${count}名の受付を確定`:'来場した方を選んでください';$('checkin-submit').disabled=count===0;}
 function stopCamera() {
-  scanning=false;
+  cameraRequest++;scanning=false;
   if(scanFrame)cancelAnimationFrame(scanFrame);scanFrame=null;
   if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
-  $('video').srcObject=null;$('video').classList.remove('live');$('camera-idle').hidden=false;
+  $('video').srcObject=null;$('video').classList.remove('live');$('camera-box').hidden=true;$('alternatives').hidden=false;$('start-camera').disabled=!state?.people.length;
   $('start-camera').hidden=false;$('stop-camera').hidden=true;
 }
 async function startCamera() {
   if(!state?.people.length || busy || scanning)return;
   if(!navigator.mediaDevices?.getUserMedia){notify('カメラを利用できません。HTTPSのURLをSafariで開き、カメラを許可してください。','error');return;}
-  const generation=session;scanning=true;$('start-camera').disabled=true;
+  const request=++cameraRequest;
+  scanning=true;
+  $('notice').hidden=true;
+  $('camera-hint').textContent='カメラを起動中…';
+  $('camera-box').hidden=$('stop-camera').hidden=false;
+  $('start-camera').hidden=$('alternatives').hidden=true;
+  $('camera-box').scrollIntoView({block:'nearest'});
   try {
     const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
-    if(generation!==session || !scanning){s.getTracks().forEach(t=>t.stop());return;}
+    if(request!==cameraRequest || !scanning){s.getTracks().forEach(t=>t.stop());return;}
     stream=s;$('video').srcObject=s;await $('video').play();
-    $('video').classList.add('live');$('camera-idle').hidden=true;$('start-camera').hidden=true;$('stop-camera').hidden=false;
+    if(request!==cameraRequest)return;
+    $('video').classList.add('live');
+    $('camera-hint').textContent='QRコードを枠に合わせてください';
     const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});let last=0;
     const tick=timestamp=>{
       if(!scanning || !state)return;
@@ -221,8 +260,8 @@ async function startCamera() {
       const code=window.jsQR(data.data,data.width,data.height,{inversionAttempts:'attemptBoth'});
       if(code){stopCamera();showGroup(code.data);}
     };scanFrame=requestAnimationFrame(tick);
-  } catch(e){stopCamera();notify(e.name==='NotAllowedError'?'カメラが許可されていません。SafariのWebサイト設定で許可するか、名簿から名前で受付してください。':'カメラを起動できません。ほかのカメラアプリを閉じて、再度お試しください。','error');}
-  finally{$('start-camera').disabled=!state?.people.length;}
+  } catch(e){if(request!==cameraRequest)return;stopCamera();notify(e.name==='NotAllowedError'?'カメラが許可されていません。SafariのWebサイト設定で許可するか、名簿から名前で受付してください。':'カメラを起動できません。ほかのカメラアプリを閉じて、再度お試しください。','error');}
+
 }
 async function saveFile(content,type,name) {
   const file=new File([content],name,{type});
@@ -240,6 +279,8 @@ async function checkOffline() {
     if(!result.ready)throw new Error();
     $('offline-state').textContent='オフライン準備完了';$('cache-detail').textContent=`必要ファイル ${result.count}件を保存済み。次に機内モードで起動と受付を確認してください。`;
   } catch {$('offline-state').textContent='オフライン準備未完了';$('cache-detail').textContent='オンラインでホーム画面のアイコンから開き直してください。ファイルを直接開く方法ではオフライン用保存ができません。';}
+  $('prep-status').textContent=$('offline-state').textContent;
+  $('offline-state').className=$('prep-status').className=$('offline-state').textContent==='オフライン準備完了'?'ready':'incomplete';
 }
 
 function openSecret(mode){
@@ -284,7 +325,27 @@ $('backup-form').addEventListener('submit',e=>{e.preventDefault();run(async()=>{
 });});
 document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>switchTab(b.dataset.tab)));
 $('search').addEventListener('input',renderList);$('filter').addEventListener('change',renderList);
-$('manual-form').addEventListener('submit',e=>{e.preventDefault();showGroup($('manual-id').value,true);});
+$('pick-roster').addEventListener('click',()=>$('roster-file').click());
+function findPeople(review){
+  $('filter').value=review?'review':'all';
+  $('search').value='';
+  renderList();
+  switchTab('list');
+  if(!review)$('search').focus();
+}
+$('find-name').addEventListener('click',()=>findPeople(false));
+$('review-link').addEventListener('click',()=>findPeople(true));
+$('manual-entry').addEventListener('toggle',()=>{
+  if($('manual-entry').open)$('manual-id').focus();
+});
+$('manual-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  const id=$('manual-id').value.normalize('NFKC').trim();
+  if(!/^(KSD4-[a-f0-9]{32}|[a-z][a-z0-9]{1,19}-\d{4,9})$/i.test(id)){
+    notify('受付番号は「EV2701-0001」の形式で入力してください。','error');return;
+  }
+  showGroup(/^KSD4-/i.test(id)&&id.length===37?'KSD4-'+id.slice(5).toLowerCase():id,true);
+});
 $('start-camera').addEventListener('click',startCamera);$('stop-camera').addEventListener('click',stopCamera);
 $('close-group').addEventListener('click',()=>$('group-dialog').close());
 $('group-dialog').addEventListener('close',()=>{$('group-members').replaceChildren();$('review-note').value='';$('group-warning').textContent='';currentGroupId=null;});
@@ -299,7 +360,7 @@ $('checkin-form').addEventListener('submit',e=>{e.preventDefault();const ids=new
   const next=structuredClone(state),now=new Date().toISOString();let count=0;
   for(const p of next.people)if(p.groupId===currentGroupId&&ids.has(p.id)&&!p.checkedAt){p.checkedAt=now;count++;}
   if(!count)throw new Error('選択された方はすでに受付済みです。');
-  if(await commit(next)){$('group-dialog').close();notify(`${count}名の受付を保存しました。`,'success');}
+  if(await commit(next)){$('group-dialog').close();if(!$('tab-scan').hidden)window.scrollTo(0,0);notify(`${count}名の受付を保存しました。`,'success');}
 });});
 $('roster-file').addEventListener('change',e=>{const file=e.target.files[0];e.target.value='';if(!file)return;run(async()=>{
   if(!state)throw new Error('受付データを開き直してください。');
@@ -347,7 +408,10 @@ $('erase').addEventListener('click',()=>run(async()=>{
 $('check-offline').addEventListener('click',checkOffline);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopCamera();});
 window.addEventListener('pagehide',stopCamera);
-function networkStatus(){$('network').textContent=navigator.onLine?'オンライン':'オフライン';}
+function networkStatus(){
+  $('network').textContent=navigator.onLine?'オンライン':'オフライン';
+  $('network').classList.toggle('offline',!navigator.onLine);
+}
 window.addEventListener('online',networkStatus);window.addEventListener('offline',networkStatus);networkStatus();
 
 async function init(){
