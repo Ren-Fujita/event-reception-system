@@ -1,7 +1,8 @@
-export const APP_VERSION = '1.3.2';
+export const APP_VERSION = '1.5.0';
 export const EVENT_NAME = '第4回 笠戸島白浜海岸をキレイにしよう！';
 export const CSV_HEADERS = ['受付ID', '人物ID', '氏名', '区分', '申込代表者', '受付メモ'];
 export const RECEIPT_HEADER = '受付番号';
+export const GRADE_HEADER = '学年・年齢';
 export const MAX_PEOPLE = 10000;
 
 function validateReceiptNumbers(people){
@@ -46,7 +47,7 @@ export function rosterFromCSV(text) {
   if (cols.some(i => i < 0) || new Set(headers).size !== headers.length)
     throw new Error('列が一致しません。付属スクリプトで作成した「受付名簿」シートをCSVで保存してください。');
   if (rows.length > MAX_PEOPLE) throw new Error('1万名を超える名簿には対応していません。');
-  const ids = new Set(),receiptColumn=headers.indexOf(RECEIPT_HEADER);
+  const ids = new Set(),receiptColumn=headers.indexOf(RECEIPT_HEADER),gradeColumn=headers.indexOf(GRADE_HEADER);
   return validateReceiptNumbers(rows.map((row, index) => {
     if (row.length !== headers.length) throw new Error(`${index + 2}行目の列数が一致しません。`);
     const [groupId, id, name, role, representative, note] = cols.map(c => row[c].trim());
@@ -55,7 +56,9 @@ export function rosterFromCSV(text) {
     if (!name || name.length > 200 || !['子ども', '保護者'].includes(role) || note.length > 2000 || representative.length > 200)
       throw new Error(`${index + 2}行目の氏名・区分・メモを確認してください。`);
     const receiptNumber=receiptColumn<0?'':row[receiptColumn].trim();
-    ids.add(id); return {groupId, id, name, role, representative, note, checkedAt: null,...(receiptNumber?{receiptNumber}:{})};
+    const grade=gradeColumn<0?undefined:row[gradeColumn].trim();
+    if(grade!==undefined&&(grade.length>100||/[\r\n]/.test(grade)))throw new Error(`${index + 2}行目の学年・年齢を確認してください。`);
+    ids.add(id); return {groupId, id, name, role, representative, note, checkedAt: null,...(receiptNumber?{receiptNumber}:{}),...(grade===undefined?{}:{grade})};
   }));
 }
 
@@ -70,18 +73,20 @@ export function mergeRoster(current, incoming) {
       throw new Error('受付済みの人物情報が変わっています。元の名簿を確認してください。');
     if(prior?.receiptNumber&&p.receiptNumber&&prior.receiptNumber!==p.receiptNumber)throw new Error('同じ申込の受付番号が変更されています。元の名簿を確認してください。');
     const receiptNumber=p.receiptNumber||prior?.receiptNumber;
-    return {...p, checkedAt: prior?.checkedAt || null,...(receiptNumber?{receiptNumber}:{})};
+    const grade=p.grade===undefined?prior?.grade:p.grade;
+    return {...p, checkedAt: prior?.checkedAt || null,...(receiptNumber?{receiptNumber}:{}),...(grade===undefined?{}:{grade})};
   }));
 }
 
 export function validateState(data) {
   if (!data || data.version !== 1 || typeof data.eventName !== 'string' || data.eventName.length > 200 || !Array.isArray(data.people) || data.people.length > MAX_PEOPLE)
     throw new Error('バックアップ内の名簿形式が正しくありません。');
-  if(data.people.some(p => !p || !['groupId','id','name','role','representative','note'].every(k=>typeof p[k]==='string') || (p.receiptNumber!==undefined&&typeof p.receiptNumber!=='string')))
+  if(data.people.some(p => !p || !['groupId','id','name','role','representative','note'].every(k=>typeof p[k]==='string') || (p.receiptNumber!==undefined&&typeof p.receiptNumber!=='string') || (p.grade!==undefined&&typeof p.grade!=='string')))
     throw new Error('バックアップ内の人物情報が正しくありません。');
-  const csv = toCSV([[...CSV_HEADERS,RECEIPT_HEADER], ...data.people.map(p => [p.groupId,p.id,p.name,p.role,p.representative,p.note,p.receiptNumber||''])], false);
+  const csv = toCSV([[...CSV_HEADERS,RECEIPT_HEADER,GRADE_HEADER], ...data.people.map(p => [p.groupId,p.id,p.name,p.role,p.representative,p.note,p.receiptNumber||'',p.grade||''])], false);
   const valid = data.people.length ? rosterFromCSV(csv) : [];
   for (let i = 0; i < valid.length; i++) {
+    if(data.people[i].grade===undefined)delete valid[i].grade;
     const at = data.people[i].checkedAt;
     if (at !== null && (typeof at !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(at) || !Number.isFinite(Date.parse(at)))) throw new Error('受付日時が正しくありません。');
     valid[i].checkedAt = at;
@@ -101,7 +106,7 @@ export function validateState(data) {
 
 export function retainReviews(current,incoming,reviews={}) {
   const result={};
-  const source=people=>JSON.stringify(people.map(({id,name,role,representative,note})=>({id,name,role,representative,note})).sort((a,b)=>a.id.localeCompare(b.id)));
+  const source=people=>JSON.stringify(people.map(({id,name,role,representative,note,grade})=>({id,name,role,representative,note,grade:grade||''})).sort((a,b)=>a.id.localeCompare(b.id)));
   for(const [id,review] of Object.entries(reviews)){
     const next=incoming.filter(p=>p.groupId===id);
     if(next.length)result[id]={note:review.note,confirmedAt:source(current.filter(p=>p.groupId===id))===source(next)?review.confirmedAt:null};
@@ -121,6 +126,7 @@ export function mergeLegacyState(current,legacy){
     if(existing){
       if(['groupId','name','role'].some(field=>existing[field]!==person[field]))throw new Error('旧版と現在の人物情報が一致しません。現在の記録は変更していません。');
       existing.checkedAt=existing.checkedAt||person.checkedAt;
+      if(existing.grade===undefined&&person.grade!==undefined)existing.grade=person.grade;
     }else people.set(person.id,{...person});
   }
   const merged=Array.from(people.values(),person=>({...person,...(numbers.has(person.groupId)?{receiptNumber:numbers.get(person.groupId)}:{})}));
